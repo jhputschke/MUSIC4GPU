@@ -602,6 +602,15 @@ bool Advance::gpu_features_supported() const {
     return true;
 }
 
+// MUSIC_STRING_GPU_CHECK=1: compare every GPU string fill with the CPU's.
+static bool string_gpu_check_mode() {
+    static const bool on = []() {
+        const char* e = getenv("MUSIC_STRING_GPU_CHECK");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    return on;
+}
+
 // MUSIC_SOURCE_GRID_FILL: how the pre-pass below gets the jet source.
 //   unset / 1  from the source's grid fill, if it has one (default)
 //   0          cell by cell, as before the grid fill existed
@@ -647,9 +656,17 @@ void Advance::prefill_hydro_source_on_cpu(double tau, int rk_flag,
     // qi_source_buf layout: [alpha * Ncells + cell]; written for alpha 0..4.
     float* qb = gpu_grid_.qi_source_buf;
 
+    // string_source_gpu 1: the strings' source on the GPU, alpha 0..3 of
+    // every cell written here; the jet source is added to it below.
+    const bool main_gpu = with_main
+        && string_source_on_gpu(tau_rk, tauRkFactor, Nx, Ny, Neta, qb);
+    const bool main_cpu = with_main && !main_gpu;
+    const bool check_gpu = main_gpu && string_gpu_check_mode();
+
     // Every cell queries tau_rk: let the sources precompute what depends on
     // it alone once, not per cell (results unchanged).
-    if (with_main) hydro_source_terms_ptr->prepare_for_query_tau(tau_rk);
+    if (main_cpu || check_gpu)
+        hydro_source_terms_ptr->prepare_for_query_tau(tau_rk);
     if (with_jets) hydro_source_terms_from_jets_ptr_->prepare_for_query_tau(tau_rk);
 
     const int grid_mode = source_grid_fill_mode();
@@ -675,12 +692,15 @@ void Advance::prefill_hydro_source_on_cpu(double tau, int rk_flag,
     }
     // what is left for the loop over all cells
     const bool loop_jets = with_jets && !jets_on_grid;
-    const bool loop_all  = with_main || loop_jets;
+    const bool loop_all  = main_cpu || loop_jets;
 
     // Zero what the last fill wrote: the whole buffer after a loop over all
     // cells (or at the first fill), else just the cells written.  Leaving
-    // the rest untouched also keeps its pages on the GPU.
-    if (loop_all || src_buf_unknown_) {
+    // the rest untouched also keeps its pages on the GPU.  After the GPU's
+    // string fill only alpha 4 (the baryon source, off with it) is left.
+    if (main_gpu) {
+        std::memset(qb + static_cast<size_t>(4) * N, 0, N * sizeof(float));
+    } else if (loop_all || src_buf_unknown_) {
         std::memset(qb, 0, static_cast<size_t>(5) * N * sizeof(float));
     } else {
         for (const int c : src_written_) {
@@ -688,11 +708,48 @@ void Advance::prefill_hydro_source_on_cpu(double tau, int rk_flag,
         }
     }
     src_written_.clear();
-    src_buf_unknown_ = loop_all;
+    src_buf_unknown_ = loop_all || main_gpu;
+
+    if (check_gpu) {
+        // the GPU's string source against the CPU's loop over all cells
+        bench::Timer _ct("advance.string_source_gpu_check");
+        std::vector<float> ref(static_cast<size_t>(5) * N, 0.f);
+        fill_hydro_source_all_cells(ref.data(), tau_rk, arenaFieldsCurr,
+                                    true, false);
+        double emax = 0., dmax = 0., s0g = 0., s0c = 0., s3g = 0., s3c = 0.,
+               s3abs = 0.;
+        for (int c = 0; c < N; ++c) {
+            emax = std::max(emax, std::abs(double(ref[c])));
+            for (int ii = 0; ii < 4; ii++) {
+                dmax = std::max(dmax, std::abs(double(qb[ii * N + c])
+                                               - double(ref[ii * N + c])));
+            }
+            s0g += qb[c];
+            s0c += ref[c];
+            s3g += qb[3 * N + c];
+            s3c += ref[3 * N + c];
+            s3abs += std::abs(double(ref[3 * N + c]));
+        }
+        const double rel = emax > 0. ? dmax / emax : dmax;
+        const double srel = s0c != 0. ? std::abs(s0g / s0c - 1.) : std::abs(s0g);
+        const double srel3 = s3abs > 0. ? std::abs(s3g - s3c) / s3abs : 0.;
+        if (string_gpu_check_.fills < 4) {
+            fprintf(stderr, "[MUSIC-STRING-GPU-CHECK] tau = %.4f, %d strings, "
+                    "%d remnants: max |GPU - CPU| = %.3g of max j^tau, "
+                    "sum j^tau GPU/CPU - 1 = %.3g, sum j^eta diff / "
+                    "sum |j^eta| = %.3g\n", tau_rk, string_pack_.n_strings,
+                    string_pack_.n_remnants, rel, s0c != 0. ? s0g / s0c - 1. : 0.,
+                    srel3);
+        }
+        string_gpu_check_.fills++;
+        string_gpu_check_.max_rel = std::max(string_gpu_check_.max_rel, rel);
+        string_gpu_check_.max_sum_rel = std::max(string_gpu_check_.max_sum_rel, srel);
+        string_gpu_check_.max_sum_rel3 = std::max(string_gpu_check_.max_sum_rel3, srel3);
+    }
 
     if (loop_all) {
         fill_hydro_source_all_cells(qb, tau_rk, arenaFieldsCurr,
-                                    with_main, loop_jets);
+                                    main_cpu, loop_jets, main_gpu);
     }
 
     if (jets_on_grid) {
@@ -705,8 +762,16 @@ void Advance::prefill_hydro_source_on_cpu(double tau, int rk_flag,
             const int iy   = src_cells_[3*k + 1];
             const int ieta = src_cells_[3*k + 2];
             const int c = arenaFieldsCurr.getFieldIdx(ix, iy, ieta);
+            if (main_gpu) {
+                // on top of the GPU's string source (in float)
+                for (int ii = 0; ii < 4; ii++) {
+                    qb[ii * N + c] += static_cast<float>(
+                            tauRkFactor * src_j_[4*k + ii]);
+                }
+                continue;
+            }
             EnergyFlowVec j_mu = {0};
-            if (with_main) {
+            if (main_cpu) {
                 FlowVec u_local;
                 for (int ii = 0; ii < 4; ii++)
                     u_local[ii] = arenaFieldsCurr.u_[ii][c];
@@ -721,7 +786,7 @@ void Advance::prefill_hydro_source_on_cpu(double tau, int rk_flag,
             if (!loop_all) src_written_.push_back(c);
         }
 
-        if (grid_mode == 2) {
+        if (grid_mode == 2 && !main_gpu) {
             // compare with the loop over all cells asking both sources
             std::vector<float> ref(static_cast<size_t>(5) * N, 0.f);
             fill_hydro_source_all_cells(ref.data(), tau_rk, arenaFieldsCurr,
@@ -748,7 +813,8 @@ void Advance::prefill_hydro_source_on_cpu(double tau, int rk_flag,
 
 void Advance::fill_hydro_source_all_cells(float* qb, double tau_rk,
                                           Fields &arenaFieldsCurr,
-                                          bool with_main, bool with_jets) {
+                                          bool with_main, bool with_jets,
+                                          bool add) {
     const int Nx    = arenaFieldsCurr.nX();
     const int Ny    = arenaFieldsCurr.nY();
     const int Neta  = arenaFieldsCurr.nEta();
@@ -797,6 +863,15 @@ void Advance::fill_hydro_source_all_cells(float* qb, double tau_rk,
                         tau_rk, x_local, y_local, eta_s_local, u_local);
             }
         }
+        if (add) {
+            for (int ii = 0; ii < 4; ii++) {
+                qb[ii * N + c] += static_cast<float>(tauRkFactor * j_mu[ii]);
+            }
+            if (rhob_src) {
+                qb[4 * N + c] += static_cast<float>(tauRkFactor * j_rhob);
+            }
+            continue;
+        }
         for (int ii = 0; ii < 4; ii++) {
             qb[ii * N + c] = static_cast<float>(tauRkFactor * j_mu[ii]);
         }
@@ -804,6 +879,65 @@ void Advance::fill_hydro_source_all_cells(float* qb, double tau_rk,
             qb[4 * N + c] = static_cast<float>(tauRkFactor * j_rhob);
         }
     }
+}
+
+Advance::StringGPUCheck::~StringGPUCheck() {
+    if (fills == 0) return;
+    fprintf(stderr, "[MUSIC-STRING-GPU-CHECK] %ld GPU string fills compared "
+                    "with the CPU: worst max |GPU - CPU| = %.3g of max j^tau, "
+                    "worst |sum j^tau GPU/CPU - 1| = %.3g, worst sum j^eta "
+                    "diff / sum |j^eta| = %.3g\n",
+            fills, max_rel, max_sum_rel, max_sum_rel3);
+}
+
+bool Advance::string_source_on_gpu(double tau_rk, double tauRkFactor,
+                                   int Nx, int Ny, int Neta, float* out) {
+    if (DATA.string_source_gpu != 1 || string_gpu_off_) return false;
+    auto off = [this](const std::string &why) {
+        string_gpu_off_ = true;
+        music_message << "string_source_gpu 1: the string source stays on "
+                      << "the CPU (" << why << ")";
+        music_message.flush("warning");
+        return false;
+    };
+    auto *strings =
+        dynamic_cast<HydroSourceStrings*>(hydro_source_terms_ptr.get());
+    if (strings == nullptr)
+        return off("the initial-state source is not the strings'");
+    if (DATA.turn_on_rhob == 1) return off("baryon source, Include_Rhob 1");
+    if (!string_gpu_) {
+        if (!StringSourceGPU::available())
+            return off("no GPU, or no string_source_fill kernel");
+        string_gpu_.reset(new StringSourceGPU());
+        music_message << "string_source_gpu 1: the strings' energy-momentum "
+                      << "source is filled on the GPU";
+        music_message.flush("info");
+    }
+    bench::Timer _bt("advance.string_source_gpu");
+    strings->pack_for_gpu(tau_rk, string_pack_);
+    if (!string_pack_.ok) return off(string_pack_.why_not);
+    StringSourceParams p{};
+    p.nx = Nx;
+    p.ny = Ny;
+    p.neta = Neta;
+    p.n_strings = string_pack_.n_strings;
+    p.n_remnants = string_pack_.n_remnants;
+    p.string_fields = StringSourcePack::STRING_FIELDS;
+    p.remnant_fields = StringSourcePack::REMNANT_FIELDS;
+    p.x0 = static_cast<float>(-DATA.x_size/2.);
+    p.dx = static_cast<float>(DATA.delta_x);
+    p.y0 = static_cast<float>(-DATA.y_size/2.);
+    p.dy = static_cast<float>(DATA.delta_y);
+    p.eta0 = static_cast<float>(-DATA.eta_size/2.);
+    p.deta = static_cast<float>(DATA.delta_eta);
+    p.inv_tau = static_cast<float>(1./tau_rk);
+    p.scale = static_cast<float>(tauRkFactor*string_pack_.scale);
+    p.shift_frac = string_pack_.shift_frac;
+    p.small_eps = static_cast<float>(Util::small_eps);
+    if (!string_gpu_->fill(p, string_pack_.strings.data(),
+                           string_pack_.remnants.data(), out))
+        return off("the GPU fill failed");
+    return true;
 }
 
 bool Advance::gpu_charges_ok(const Fields &arena) {

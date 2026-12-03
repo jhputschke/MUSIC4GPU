@@ -11,17 +11,20 @@
 #include "u_derivative.h"
 #include "reconst.h"
 #include "hydro_source_base.h"
+#include "hydro_source_strings.h"
 #include "pretty_ostream.h"
 
 #ifdef USE_METAL
 #include "gpu/GPUGrid.h"
 #include "gpu/MetalPipelines.h"
+#include "gpu/StringSourceGPU.h"
 #include "gpu/gpu_types.h"
 // Shared alias so the GPU dispatch logic in advance.cpp is back-end agnostic.
 using GPUPipelines = MetalPipelines;
 #elif defined(USE_CUDA)
 #include "gpu/GPUGrid.h"
 #include "gpu/CUDAPipelines.h"
+#include "gpu/StringSourceGPU.h"
 #include "gpu/gpu_types.h"
 using GPUPipelines = CUDAPipelines;
 #endif
@@ -141,9 +144,31 @@ class Advance {
     // The pre-pass's loop over every cell: writes tau_rk * j^alpha of the
     // sources selected into out[alpha * Ncells + cell] (alpha 0..3, and 4
     // with turn_on_rhob); out must be zero where nothing is written.
+    // add: out[...] += instead of = (on top of the GPU's string source).
     void       fill_hydro_source_all_cells(float* out, double tau_rk,
                                            Fields &arenaFieldsCurr,
-                                           bool with_main, bool with_jets);
+                                           bool with_main, bool with_jets,
+                                           bool add = false);
+    // string_source_gpu 1: the initial-state source, when it is
+    // HydroSourceStrings without baryon source and pre-flow, filled on the GPU
+    // into out[alpha * Ncells + cell] for alpha 0..3 (every cell), as the CPU
+    // fill would write it.  false: not possible (then never tried again in
+    // this run, with a warning) and out untouched; the caller fills on the CPU.
+    bool       string_source_on_gpu(double tau_rk, double tauRkFactor,
+                                    int Nx, int Ny, int Neta, float* out);
+    std::unique_ptr<StringSourceGPU> string_gpu_;
+    StringSourcePack                 string_pack_;
+    bool                             string_gpu_off_ = false;
+    // MUSIC_STRING_GPU_CHECK=1: every GPU fill compared with the CPU's loop
+    // over all cells; the run's worst differences are printed when this
+    // object is destroyed.
+    struct StringGPUCheck {
+        long   fills = 0;
+        double max_rel = 0.;       // max |GPU - CPU| / max |CPU j^tau| of a fill
+        double max_sum_rel = 0.;   // |sum GPU j^tau / sum CPU j^tau - 1|
+        double max_sum_rel3 = 0.;  // the same for j^eta, relative to sum |j^eta|
+        ~StringGPUCheck();
+    } string_gpu_check_;
     // Jet source through HydroSourceBase::get_hydro_energy_source_on_grid:
     // the source hands over the few cells it reaches, so the pre-pass writes
     // those instead of asking every cell (same values).  The buffer is then

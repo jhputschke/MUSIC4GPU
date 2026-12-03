@@ -8,6 +8,7 @@
 #include <limits>
 #include <vector>
 #include <memory>
+#include <string>
 #include "hydro_source_base.h"
 
 //! This data structure contains a QCD string object
@@ -68,6 +69,27 @@ struct StringTransverseBins {
         if (!(fx >= 0. && fx < nx && fy >= 0. && fy < ny)) return nullptr;
         return &bins[static_cast<int>(fx)*ny + static_cast<int>(fy)];
     }
+};
+
+
+//! The energy-momentum source of the strings and remnants active at one query
+//! time, flattened for the GPU (StringSourceGPU, opt-in string_source_gpu 1):
+//! STRING_FIELDS floats per string, REMNANT_FIELDS per remnant, in the order
+//! the CPU's get_hydro_energy_source evaluates them.  Only strings with a
+//! segment in reach and remnants that deposit now are packed (the others add
+//! nothing).  ok is false, with the reason, when the GPU cannot reproduce the
+//! CPU's source (transverse pre-flow on).
+struct StringSourcePack {
+    static constexpr int STRING_FIELDS = 20;
+    static constexpr int REMNANT_FIELDS = 16;
+    std::vector<float> strings;
+    std::vector<float> remnants;
+    int n_strings = 0;
+    int n_remnants = 0;
+    float shift_frac = 0.f;     // stringTransverseShiftFrac
+    double scale = 0.;          // 1/(delta_tau hbarc): j_mu in 1/fm^4
+    bool ok = false;
+    std::string why_not;
 };
 
 
@@ -172,6 +194,11 @@ class HydroSourceStrings : public HydroSourceBase {
 
     void prepare_list_for_current_tau_frame(const double tau_local);
     void prepare_for_query_tau(const double tau) override;
+
+    //! The strings and remnants of the current tau frame at query time tau,
+    //! for StringSourceGPU (energy-momentum only; the caller keeps the baryon
+    //! and charge sources on the CPU).
+    void pack_for_gpu(const double tau, StringSourcePack &pack) const;
     void compute_norm_for_strings();
     double getStringTransverseCoord(const double xl, const double xr,
                                     const double etaFrac) const;

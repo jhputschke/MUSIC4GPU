@@ -670,6 +670,12 @@ InitData read_in_parameters(std::string input_file) {
     tempinput = Util::StringFind4(input_file, "active_region_dtau");
     if (tempinput != "empty") istringstream(tempinput) >> temp_ar_dtau;
     parameter_list.active_region_dtau = temp_ar_dtau;
+    // string_source_gpu: the strings' source filled on the GPU (opt-in, 0 =
+    // CPU).  See Advance::prefill_hydro_source_on_cpu.
+    int temp_ss_gpu = 0;
+    tempinput = Util::StringFind4(input_file, "string_source_gpu");
+    if (tempinput != "empty") istringstream(tempinput) >> temp_ss_gpu;
+    parameter_list.string_source_gpu = temp_ss_gpu;
     music_message << " DeltaTau = " << parameter_list.delta_tau << " fm";
     music_message.flush("info");
 
@@ -1089,6 +1095,8 @@ void set_parameter(InitData &parameter_list, std::string parameter_name,
         parameter_list.active_region_halo = static_cast<int>(value);
     if (parameter_name == "active_region_dtau")
         parameter_list.active_region_dtau = value;
+    if (parameter_name == "string_source_gpu")
+        parameter_list.string_source_gpu = static_cast<int>(value);
 
     if (parameter_name == "dtau") {
         parameter_list.delta_tau = value;

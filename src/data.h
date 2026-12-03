@@ -117,6 +117,13 @@ typedef struct init_data {
     double active_region_eps;
     int    active_region_halo;
     double active_region_dtau;
+    //! the strings' energy-momentum source on the GPU (StringSourceGPU;
+    //! opt-in): 1 fills the source of HydroSourceStrings at every cell with one
+    //! GPU kernel instead of the CPU pre-pass's loop over all cells (float, as
+    //! the buffer the hydro kernel reads).  Only without a baryon source
+    //! (Include_Rhob 0) and transverse pre-flow; otherwise, and for other
+    //! sources, the CPU fill.  0 (the default): the CPU fill.
+    int    string_source_gpu = 0;
     double dtaudxRatio;
 
     bool resetDtau;
