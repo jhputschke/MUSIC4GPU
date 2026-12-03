@@ -27,6 +27,11 @@ public:
     // from another version).  Advance stops the run then instead of falling
     // back to the CPU (MUSIC_FORCE_CPU=1 runs on the CPU on purpose).
     bool library_error() const { return library_error_; }
+    // The Metal objects, for other GPU code in libmusic (FreeStreamGPU):
+    // id<MTLDevice>, id<MTLCommandQueue>, id<MTLLibrary>; null before initialize().
+    void* metal_device() const { return device_; }
+    void* metal_queue() const { return cmd_queue_; }
+    void* metal_library() const { return library_; }
     const std::string& library_path() const { return library_path_; }
 
     // Dispatch gpu_make_w_source over the full grid.

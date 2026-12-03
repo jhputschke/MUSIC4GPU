@@ -194,4 +194,22 @@ static __constant__ float GMUNU_DIAG[4] = {-1.f, 1.f, 1.f, 1.f};
 static const float GMUNU_DIAG[4] = {-1.f, 1.f, 1.f, 1.f};
 #endif
 
+// Free streaming in 2+1D on the GPU (FreeStreamGPU, kernel fs_stream_tensor_2d):
+// the grid of freestream-milne (index is = ny * ix + iy, node coordinates
+// xmin + ix * dx, ymin + iy * dy) and the time step.
+struct FSStream2DParams {
+    int   nx;
+    int   ny;
+    int   nphi;     // directions phi_p of the angular integral
+    int   pad0;
+    float dx;
+    float dy;
+    float xmin;
+    float ymin;
+    float dtau;     // tau - tau0: how far each direction has streamed
+    float tau;
+    float dphip;    // 2 pi / nphi
+    float pad1;
+};
+
 #endif // MUSIC_GPU_TYPES_H
