@@ -46,6 +46,8 @@ if (USE_METAL)
     set(SOURCES ${SOURCES}
         gpu/GPUGrid.mm
         gpu/MetalPipelines.mm
+        gpu/FreeStreamGPU.mm
+        gpu/StringSourceGPU.mm
         )
 
     # Compile the Metal shader to a .metallib at build time.
@@ -94,6 +96,8 @@ if (USE_CUDA)
         gpu/GPUGrid_cuda.cu
         gpu/CUDAPipelines.cu
         gpu/music_kernels.cu
+        gpu/FreeStreamGPU_cuda.cu
+        gpu/StringSourceGPU_cuda.cu
         )
 endif()
 
@@ -124,6 +128,8 @@ if (USE_METAL)
     set_source_files_properties(
         gpu/GPUGrid.mm
         gpu/MetalPipelines.mm
+        gpu/FreeStreamGPU.mm
+        gpu/StringSourceGPU.mm
         PROPERTIES COMPILE_FLAGS "-x objective-c++"
     )
     # Include gpu/ subdirectory for header search
@@ -139,6 +145,8 @@ if (USE_CUDA)
         gpu/GPUGrid_cuda.cu
         gpu/CUDAPipelines.cu
         gpu/music_kernels.cu
+        gpu/FreeStreamGPU_cuda.cu
+        gpu/StringSourceGPU_cuda.cu
         PROPERTIES LANGUAGE CUDA
     )
     # USE_CUDA / NDEBUG must reach the nvcc compilation too (COMPILE_FLAGS is

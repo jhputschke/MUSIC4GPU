@@ -897,6 +897,64 @@ void HydroSourceStrings::get_hydro_energy_source(
 }
 
 
+void HydroSourceStrings::pack_for_gpu(const double tau,
+                                      StringSourcePack &pack) const {
+    pack = StringSourcePack();
+    if (preEqFlowFactor_ != 0.) {
+        pack.why_not = "transverse pre-flow (stringPreEqFlowFactor != 0)";
+        return;
+    }
+    const double dtau = DATA.delta_tau;
+    pack.shift_frac = static_cast<float>(stringTransverseShiftFrac_);
+    pack.scale = 1./(dtau*Util::hbarc);
+    const int SF = StringSourcePack::STRING_FIELDS;
+    const int RF = StringSourcePack::REMNANT_FIELDS;
+    pack.strings.reserve(SF*QCD_strings_list_current_tau.size());
+    for (std::size_t i = 0; i < QCD_strings_list_current_tau.size(); i++) {
+        auto const &it = QCD_strings_list_current_tau[i];
+        const StringConsts &sc = string_consts_[i];
+        const StringSegments seg = string_segments(*it, tau);
+        if (!seg.flag_left && !seg.flag_right) continue;   // no envelope: adds 0
+        const float f[SF] = {
+            float(it->eta_s_left), float(it->eta_s_right),
+            float(it->x_pl), float(it->x_pr), float(it->y_pl), float(it->y_pr),
+            float(it->sigma_x), float(it->sigma_eta),
+            float(sc.prefactor_etas*sc.prefactor_prep*it->norm),
+            float(sc.skip_dis_x), float(sc.skip_dis_eta),
+            float(seg.eta_s_L), float(seg.eta_s_R),
+            float(seg.eta_s_L_next), float(seg.eta_s_R_next),
+            seg.flag_left ? 1.f : 0.f, seg.flag_right ? 1.f : 0.f,
+            float(it->y_l), float(it->y_r), 0.f};
+        pack.strings.insert(pack.strings.end(), f, f + SF);
+        pack.n_strings++;
+    }
+    for (std::size_t i = 0; i < QCD_strings_remnant_list_current_tau.size(); i++) {
+        auto const &it = QCD_strings_remnant_list_current_tau[i];
+        const StringConsts &sc = remnant_consts_[i];
+        const bool flag_left = (it->tau_end_left >= tau - dtau/2.
+                                && it->tau_end_left < tau + dtau/2.
+                                && it->remnant_l > 0.);
+        const bool flag_right = (it->tau_end_right >= tau - dtau/2.
+                                 && it->tau_end_right < tau + dtau/2.
+                                 && it->remnant_r > 0.);
+        if (!flag_left && !flag_right) continue;         // deposits nothing now
+        const float f[RF] = {
+            flag_left ? 1.f : 0.f, flag_right ? 1.f : 0.f,
+            float(it->x_perp), float(it->y_perp),
+            float(it->sigma_x), float(it->sigma_eta),
+            float(sc.skip_dis_x), float(sc.skip_dis_eta),
+            float(sc.prefactor_prep*sc.prefactor_etas),
+            float(it->eta_s_left), float(it->eta_s_right),
+            float(it->remnant_l*it->E_remnant_norm_L),
+            float(it->remnant_r*it->E_remnant_norm_R),
+            float(it->y_l), float(it->y_r), 0.f};
+        pack.remnants.insert(pack.remnants.end(), f, f + RF);
+        pack.n_remnants++;
+    }
+    pack.ok = true;
+}
+
+
 double HydroSourceStrings::get_hydro_rhob_source(
         const double tau, const double x, const double y, const double eta_s,
         const FlowVec &u_mu) const {

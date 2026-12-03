@@ -2564,3 +2564,201 @@ kernel void gpu_active_freeze(
         w_prev[m * Ncells + c] = v;  w_fut[m * Ncells + c] = v;
     }
 }
+
+// ── free streaming, 2+1D (FreeStreamGPU) ─────────────────────────────────────
+//
+// Kernel: fs_stream_tensor_2d
+//   The GPU form of freestream-milne's freeStream + calculateStressTensor for
+//   DIM_ETA = DIM_RAP = 1, one time step.  One thread per cell.  For each
+//   direction phi_p the density at the source point x - dtau (cos, sin) is
+//   interpolated as there: the bicubic spline (Hermite patches from the node
+//   values and the spline's node derivatives, i.e. gsl's interp2d_bicubic),
+//   or bilinear where that is not positive.  The value goes into a
+//   per-direction buffer that keeps its old value while the source point is
+//   off the grid (as the CPU's shiftedDensity, which is never cleared).  The
+//   six non-zero components of T^{mu nu} are summed over the directions:
+//   out[ivar * N + is], ivar = tt, tx, ty, t-eta, xx, xy, x-eta, yy, y-eta,
+//   eta-eta, times dphip / tau.
+inline float fs_h00(float t) { return (2.f * t - 3.f) * t * t + 1.f; }
+inline float fs_h10(float t) { return ((t - 2.f) * t + 1.f) * t; }
+inline float fs_h01(float t) { return (3.f - 2.f * t) * t * t; }
+inline float fs_h11(float t) { return (t - 1.f) * t * t; }
+
+kernel void fs_stream_tensor_2d(
+    device const float*            z        [[buffer(0)]],
+    device const float*            zx       [[buffer(1)]],
+    device const float*            zy       [[buffer(2)]],
+    device const float*            zxy      [[buffer(3)]],
+    device float*                  shifted  [[buffer(4)]],
+    device float*                  out      [[buffer(5)]],
+    constant FSStream2DParams&     p        [[buffer(6)]],
+    device const float*            cos_phi  [[buffer(7)]],
+    device const float*            sin_phi  [[buffer(8)]],
+    uint gid [[thread_position_in_grid]])
+{
+    const int N  = p.nx * p.ny;
+    const int is = (int)gid;
+    if (is >= N) return;
+    const int ix = is / p.ny;
+    const int iy = is - p.ny * ix;
+    const float x = (float)ix * p.dx + p.xmin;
+    const float y = (float)iy * p.dy + p.ymin;
+    const float xmax_n = (float)(p.nx - 1) * p.dx + p.xmin;   // the spline's node range
+    const float ymax_n = (float)(p.ny - 1) * p.dy + p.ymin;
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a4 = 0.f, a5 = 0.f, a7 = 0.f;
+    device float* sh = shifted + (size_t)is * (size_t)p.nphi;
+    for (int k = 0; k < p.nphi; ++k) {
+        const float c = cos_phi[k];
+        const float s = sin_phi[k];
+        const float x_new = x - c * p.dtau;
+        const float y_new = y - s * p.dtau;
+        const float fx  = (x_new - p.xmin) / p.dx;
+        const float fy  = (y_new - p.ymin) / p.dy;
+        const float fxf = floor(fx);
+        const float fyf = floor(fy);
+        if (fxf >= 1.f && fxf < (float)(p.nx - 1) && fyf >= 1.f && fyf < (float)(p.ny - 1)) {
+            const int   i = (int)fxf;
+            const int   j = (int)fyf;
+            const float t = fx - fxf;
+            const float u = fy - fyf;
+            const int c00 = p.ny * i + j;
+            const int c10 = c00 + p.ny;
+            const int c01 = c00 + 1;
+            const int c11 = c10 + 1;
+            const float lin = (1.f - t) * (1.f - u) * z[c00] + t * (1.f - u) * z[c10]
+                            + (1.f - t) * u * z[c01] + t * u * z[c11];
+            float cub = 0.f;
+            if (p.xmin < x_new && x_new < xmax_n && p.ymin < y_new && y_new < ymax_n) {
+                const float ht0 = fs_h00(t), ht1 = fs_h01(t);
+                const float gt0 = fs_h10(t) * p.dx, gt1 = fs_h11(t) * p.dx;
+                const float hu0 = fs_h00(u), hu1 = fs_h01(u);
+                const float gu0 = fs_h10(u) * p.dy, gu1 = fs_h11(u) * p.dy;
+                cub = z[c00] * ht0 * hu0 + z[c10] * ht1 * hu0
+                    + z[c01] * ht0 * hu1 + z[c11] * ht1 * hu1
+                    + zx[c00] * gt0 * hu0 + zx[c10] * gt1 * hu0
+                    + zx[c01] * gt0 * hu1 + zx[c11] * gt1 * hu1
+                    + zy[c00] * ht0 * gu0 + zy[c10] * ht1 * gu0
+                    + zy[c01] * ht0 * gu1 + zy[c11] * ht1 * gu1
+                    + zxy[c00] * gt0 * gu0 + zxy[c10] * gt1 * gu0
+                    + zxy[c01] * gt0 * gu1 + zxy[c11] * gt1 * gu1;
+            }
+            sh[k] = (cub > 0.f) ? cub : lin;
+        }
+        const float v = sh[k];
+        a0 += v;
+        a1 += v * c;
+        a2 += v * s;
+        a4 += v * (c * c);
+        a5 += v * (c * s);
+        a7 += v * (s * s);
+    }
+    const float f = p.dphip / p.tau;
+    out[0 * N + is] = a0 * f;
+    out[1 * N + is] = a1 * f;
+    out[2 * N + is] = a2 * f;
+    out[3 * N + is] = 0.f;
+    out[4 * N + is] = a4 * f;
+    out[5 * N + is] = a5 * f;
+    out[6 * N + is] = 0.f;
+    out[7 * N + is] = a7 * f;
+    out[8 * N + is] = 0.f;
+    out[9 * N + is] = 0.f;
+}
+
+// ── the strings' energy-momentum source (StringSourceGPU) ────────────────────
+//
+// Kernel: string_source_fill
+//   The GPU form of HydroSourceStrings::get_hydro_energy_source over all cells
+//   (opt-in string_source_gpu 1; transverse pre-flow off, energy-momentum only).
+//   One thread per cell, every packed string and remnant with the CPU's skips:
+//   strings deposit along their segments in eta (erf envelopes), remnants at
+//   the string ends; j^tau and j^eta (j^x = j^y = 0 without pre-flow).
+//   erf differences are taken as erfc(a) - erfc(b) (no cancellation where both
+//   erf are near 1); erfc: Numerical Recipes' Chebyshev form, 1.2e-7 relative.
+inline float ss_erfc(float x) {
+    const float z = fabs(x);
+    const float t = 1.f / (1.f + 0.5f * z);
+    const float r = t * precise::exp(-z * z - 1.26551223f + t * (1.00002368f + t * (0.37409196f
+        + t * (0.09678418f + t * (-0.18628806f + t * (0.27886807f + t * (-1.13520398f
+        + t * (1.48851587f + t * (-0.82215223f + t * 0.17087277f)))))))));
+    return x >= 0.f ? r : 2.f - r;
+}
+
+kernel void string_source_fill(
+    device const float*           st   [[buffer(0)]],
+    device const float*           rm   [[buffer(1)]],
+    device float*                 out  [[buffer(2)]],
+    constant StringSourceParams&  p    [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    const int N = p.nx * p.ny * p.neta;
+    const int c = (int)gid;
+    if (c >= N) return;
+    const int ix   = c % p.nx;
+    const int iy   = (c / p.nx) % p.ny;
+    const int ieta = c / (p.nx * p.ny);
+    const float x   = p.x0 + (float)ix * p.dx;
+    const float y   = p.y0 + (float)iy * p.dy;
+    const float eta = p.eta0 + (float)ieta * p.deta;
+    const float rs2 = 0.70710678118654752f;      // 1/sqrt(2)
+    float j0 = 0.f, j3 = 0.f;
+    for (int k = 0; k < p.n_strings; ++k) {
+        device const float* f = st + k * p.string_fields;
+        const float el = f[0], er = f[1], sx = f[6], se = f[7];
+        const float skx = f[9], ske = f[10];
+        if (eta < el - ske || eta > er + ske) continue;
+        const float frac = clamp((eta - el) / max(p.small_eps, er - el), 0.f, 1.f);
+        const float xT = 0.5f * (f[2] + f[3]) + p.shift_frac * (0.5f - frac) * 0.5f * (f[2] - f[3]);
+        const float xd = x - xT;
+        if (fabs(xd) > skx) continue;
+        const float yT = 0.5f * (f[4] + f[5]) + p.shift_frac * (0.5f - frac) * 0.5f * (f[4] - f[5]);
+        const float yd = y - yT;
+        if (fabs(yd) > skx) continue;
+        const float L = f[11], R = f[12], Ln = f[13], Rn = f[14];
+        float ex = 0.f;
+        const float is = rs2 / se;
+        if (f[15] != 0.f && eta > Ln - ske && eta < L + ske)
+            ex += 0.5f * (ss_erfc((Ln - eta) * is) - ss_erfc((L - eta) * is));
+        if (f[16] != 0.f && eta > R - ske && eta < Rn + ske)
+            ex += 0.5f * (ss_erfc((R - eta) * is) - ss_erfc((Rn - eta) * is));
+        if (ex == 0.f) continue;
+        const float exy = precise::exp(-(xd * xd + yd * yd) / (2.f * sx * sx));
+        const float e_local = p.inv_tau * exy * ex * f[8];
+        const float de = er - el;
+        const float den = copysign(max(p.small_eps, fabs(de)), de);
+        const float ys = f[17] + (f[18] - f[17]) / den * (eta - el);
+        j0 += e_local * precise::cosh(ys - eta);
+        j3 += e_local * precise::sinh(ys - eta);
+    }
+    for (int k = 0; k < p.n_remnants; ++k) {
+        device const float* f = rm + k * p.remnant_fields;
+        const float xd = x - f[2];
+        const float skx = f[6], ske = f[7];
+        if (fabs(xd) > skx) continue;
+        const float yd = y - f[3];
+        if (fabs(yd) > skx) continue;
+        const float se = f[5];
+        float eL = 0.f, eR = 0.f;
+        if (f[0] != 0.f) {
+            const float d = fabs(eta - f[9]);
+            if (d < ske) eL = precise::exp(-d * d / (2.f * se * se));
+        }
+        if (f[1] != 0.f) {
+            const float d = fabs(eta - f[10]);
+            if (d < ske) eR = precise::exp(-d * d / (2.f * se * se));
+        }
+        const float cl = p.inv_tau * (eL * f[11] * precise::cosh(f[13] - eta)
+                                      + eR * f[12] * precise::cosh(f[14] - eta));
+        if (!(cl > 0.f)) continue;
+        const float sl = p.inv_tau * (eL * f[11] * precise::sinh(f[13] - eta)
+                                      + eR * f[12] * precise::sinh(f[14] - eta));
+        const float sx = f[4];
+        const float exy = f[8] * precise::exp(-(xd * xd + yd * yd) / (2.f * sx * sx));
+        j0 += exy * cl;
+        j3 += exy * sl;
+    }
+    out[0 * N + c] = j0 * p.scale;
+    out[1 * N + c] = 0.f;
+    out[2 * N + c] = 0.f;
+    out[3 * N + c] = j3 * p.scale;
+}

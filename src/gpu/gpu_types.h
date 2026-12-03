@@ -194,4 +194,51 @@ static __constant__ float GMUNU_DIAG[4] = {-1.f, 1.f, 1.f, 1.f};
 static const float GMUNU_DIAG[4] = {-1.f, 1.f, 1.f, 1.f};
 #endif
 
+// Free streaming in 2+1D on the GPU (FreeStreamGPU, kernel fs_stream_tensor_2d):
+// the grid of freestream-milne (index is = ny * ix + iy, node coordinates
+// xmin + ix * dx, ymin + iy * dy) and the time step.
+struct FSStream2DParams {
+    int   nx;
+    int   ny;
+    int   nphi;     // directions phi_p of the angular integral
+    int   pad0;
+    float dx;
+    float dy;
+    float xmin;
+    float ymin;
+    float dtau;     // tau - tau0: how far each direction has streamed
+    float tau;
+    float dphip;    // 2 pi / nphi
+    float pad1;
+};
+
+// The strings' energy-momentum source on the GPU (StringSourceGPU, kernel
+// string_source_fill; opt-in string_source_gpu 1): MUSIC's grid (cell =
+// ix + nx * (iy + ny * ieta)), the packed strings and remnants
+// (StringSourcePack), the query time, and scale = tau_rk-factor /
+// (delta_tau hbarc), so that out[alpha * N + cell] is what the CPU's fill
+// writes into qi_source_buf.
+struct StringSourceParams {
+    int   nx;
+    int   ny;
+    int   neta;
+    int   n_strings;
+    int   n_remnants;
+    int   string_fields;    // StringSourcePack::STRING_FIELDS
+    int   remnant_fields;   // StringSourcePack::REMNANT_FIELDS
+    int   pad0;
+    float x0;
+    float dx;
+    float y0;
+    float dy;
+    float eta0;
+    float deta;
+    float inv_tau;
+    float scale;
+    float shift_frac;
+    float small_eps;
+    float pad1;
+    float pad2;
+};
+
 #endif // MUSIC_GPU_TYPES_H
