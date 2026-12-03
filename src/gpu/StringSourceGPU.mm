@@ -9,9 +9,23 @@
 #include "StringSourceGPU.h"
 #include "MetalPipelines.h"
 
+// The library is built without ARC: an object from new... is ours until
+// released (with ARC, dropping the reference is enough).
+inline void mtl_release(id<MTLBuffer>& b) {
+#if !__has_feature(objc_arc)
+    if (b) [b release];
+#endif
+    b = nil;
+}
+
 struct StringSourceGPU::Impl {
     id<MTLBuffer> st = nil, rm = nil, out = nil;
     size_t st_bytes = 0, rm_bytes = 0, out_bytes = 0;
+    ~Impl() {
+        mtl_release(st);
+        mtl_release(rm);
+        mtl_release(out);
+    }
 };
 
 namespace {
@@ -34,6 +48,9 @@ id<MTLComputePipelineState> ss_pipeline() {
     }
     NSError* err = nil;
     pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+#if !__has_feature(objc_arc)
+    [fn release];                         // the pipeline keeps what it needs
+#endif
     if (!pso) {
         fprintf(stderr, "[MUSIC-GPU] string_source_fill: %s\n",
                 err ? [[err localizedDescription] UTF8String] : "no pipeline");
@@ -47,6 +64,7 @@ bool ensure(id<MTLBuffer>& b, size_t& have, size_t bytes) {
     MetalPipelines& mp = MetalPipelines::instance();
     id<MTLDevice> dev = (__bridge id<MTLDevice>)mp.metal_device();
     const size_t n = std::max<size_t>(bytes + bytes / 4, 256);
+    mtl_release(b);                       // too small: replaced
     b = [dev newBufferWithLength:n options:MTLResourceStorageModeShared];
     have = b ? n : 0;
     return b != nil;

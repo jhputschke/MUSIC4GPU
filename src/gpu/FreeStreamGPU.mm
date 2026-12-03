@@ -11,13 +11,29 @@
 #include "MetalPipelines.h"
 #include "gpu_types.h"
 
+// The library is built without ARC: an object from new... is ours until
+// released (with ARC, dropping the reference is enough).
+inline void mtl_release(id<MTLBuffer>& b) {
+#if !__has_feature(objc_arc)
+    if (b) [b release];
+#endif
+    b = nil;
+}
+
 struct FreeStreamGPU::Impl {
     id<MTLComputePipelineState> pso = nil;
-    id<MTLCommandQueue> queue = nil;
+    id<MTLCommandQueue> queue = nil;      // MetalPipelines' (not ours)
     id<MTLBuffer> z = nil, zx = nil, zy = nil, zxy = nil;
     id<MTLBuffer> shifted = nil, out = nil, cs = nil, sn = nil;
     FSStream2DParams p{};
     int n = 0;
+
+    // the buffers of the last setup (one set per event)
+    void release() {
+        for (id<MTLBuffer>* b : {&z, &zx, &zy, &zxy, &shifted, &out, &cs, &sn})
+            mtl_release(*b);
+    }
+    ~Impl() { release(); }
 };
 
 namespace {
@@ -42,6 +58,9 @@ id<MTLComputePipelineState> fs_pipeline() {
     }
     NSError* err = nil;
     pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+#if !__has_feature(objc_arc)
+    [fn release];                         // the pipeline keeps what it needs
+#endif
     if (!pso) {
         fprintf(stderr, "[MUSIC-GPU] fs_stream_tensor_2d: %s\n",
                 err ? [[err localizedDescription] UTF8String] : "no pipeline");
@@ -85,6 +104,7 @@ bool FreeStreamGPU::setup(int nx, int ny, int nphi, float dx, float dy,
         m.pso = fs_pipeline();
         if (!m.pso || nx < 4 || ny < 4 || nphi < 1) return false;
         m.queue = (__bridge id<MTLCommandQueue>)MetalPipelines::instance().metal_queue();
+        m.release();                      // the last event's buffers
         m.n = nx * ny;
         const size_t cells = sizeof(float) * (size_t)m.n;
         m.z   = shared_buffer(cells, z);
